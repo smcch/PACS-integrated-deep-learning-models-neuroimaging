@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<!--
+  MIT License
+  Copyright (c) 2025 Santiago Cepeda
+  Specialized Group in Biomedical Imaging and Computational Analysis (GEIBAC)
+
+  templates/index.html
+  --------------------
+  Single-page web UI for the GEIBAC PACS Tool (NeuroRIS-AI).
+  Allows clinicians to:
+    1. Search for patient studies on the PACS.
+    2. Browse and select individual series within a study.
+    3. Trigger a C-MOVE retrieval and AI inference job.
+    4. Monitor job progress via live polling of the /job_status endpoint.
+-->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>GEIBAC PACS Tool</title>
+    <!-- Replace logo-geibac.png in /static/ with your institution's logo -->
+    <link rel="icon" href="/static/logo-geibac.png">
+    <style>
+        /* ------------------------------------------------------------------ */
+        /* Design tokens                                                        */
+        /* ------------------------------------------------------------------ */
+        :root {
+            --primary:      #004b87;
+            --primary-dark: #0062ad;
+            --bg:           #f7f7f7;
+            --card:         #fff;
+            --text:         #333;
+            --muted:        #777;
+            --ok:           #1b8735;
+            --err:          #cc1333;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            font-family: Arial, sans-serif;
+            background-color: var(--bg);
+            padding: 20px;
+            color: var(--text);
+        }
+
+        /* ------------------------------------------------------------------ */
+        /* Header                                                              */
+        /* ------------------------------------------------------------------ */
+        header {
+            display: flex;
+            align-items: center;
+            margin-bottom: 20px;
+        }
+        header img { height: 60px; margin-right: 20px; }
+        h2 { margin-bottom: 5px; color: var(--primary); }
+
+        /* ------------------------------------------------------------------ */
+        /* Cards / panels                                                      */
+        /* ------------------------------------------------------------------ */
+        form,
+        #estudios,
+        #series_seleccionadas {
+            background-color: var(--card);
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.06);
+            margin-bottom: 20px;
+        }
+
+        hr { border: 0; height: 1px; background-color: #ddd; margin: 10px 0; }
+        label { display: block; margin-bottom: 6px; }
+
+        /* ------------------------------------------------------------------ */
+        /* Buttons                                                             */
+        /* ------------------------------------------------------------------ */
+        button {
+            background-color: var(--primary);
+            color: white;
+            border: none;
+            padding: 10px 16px;
+            border-radius: 8px;
+            cursor: pointer;
+            margin-top: 10px;
+            transition: transform .05s ease, background-color .2s ease;
+        }
+        button:hover    { background-color: var(--primary-dark); }
+        button:disabled { opacity: .6; cursor: not-allowed; }
+
+        /* ------------------------------------------------------------------ */
+        /* Status badges                                                       */
+        /* ------------------------------------------------------------------ */
+        .status-row {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin-top: 10px;
+            flex-wrap: wrap;
+        }
+        .badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 4px 8px;
+            border-radius: 999px;
+            font-size: 12px;
+            background: #eef5fb;
+            color: var(--primary);
+        }
+        .badge.ok  { background: #eaf7ef; color: var(--ok); }
+        .badge.err { background: #fdebed; color: var(--err); }
+        .muted     { color: var(--muted); }
+
+        /* ------------------------------------------------------------------ */
+        /* Progress bar                                                        */
+        /* ------------------------------------------------------------------ */
+        .progress-wrap { margin-top: 10px; }
+        .progress {
+            width: 100%;
+            height: 14px;
+            background: #eef0f3;
+            border-radius: 999px;
+            overflow: hidden;
+            position: relative;
+        }
+        .progress > .bar {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, var(--primary), var(--primary-dark));
+            transition: width .4s ease;
+        }
+        /* Indeterminate animation (used while job is running) */
+        .progress.indeterminate .bar {
+            width: 40%;
+            position: absolute;
+            left: -40%;
+            animation: indet 1.2s infinite ease-in-out;
+            background: linear-gradient(90deg, var(--primary), var(--primary-dark));
+        }
+        @keyframes indet {
+            0%   { left: -40%; }
+            50%  { left:  30%; }
+            100% { left: 100%; }
+        }
+
+        #estado { margin-top: 8px; color: var(--primary); font-weight: bold; }
+        .small  { font-size: 12px; }
+    </style>
+
+    <script>
+        // ------------------------------------------------------------------ //
+        // Global state                                                        //
+        // ------------------------------------------------------------------ //
+        let currentModality  = "MR";
+        let pollingInterval  = null;
+
+        // ------------------------------------------------------------------ //
+        // 1. Search studies                                                   //
+        // ------------------------------------------------------------------ //
+        async function buscarEstudios() {
+            const form     = document.getElementById("searchForm");
+            const formData = new FormData(form);
+            currentModality = formData.get("modality");
+
+            const resp    = await fetch("/find_studies", { method: "POST", body: formData });
+            const studies = await resp.json();
+
+            const container = document.getElementById("estudios");
+            container.innerHTML = "<h3>Available studies:</h3>";
+
+            if (!Array.isArray(studies) || studies.length === 0) {
+                container.innerHTML += '<p class="muted">No studies found for the given criteria.</p>';
+                return;
+            }
+
+            studies.forEach(study => {
+                const div = document.createElement("div");
+                div.innerHTML = `
+                    <b>${study.date}</b> — ${study.description}<br>
+                    <button onclick="cargarSeries('${study.study_uid}')">Select this study</button>
+                    <hr>`;
+                container.appendChild(div);
+            });
+        }
+
+        // ------------------------------------------------------------------ //
+        // 2. Load series for a selected study                                //
+        // ------------------------------------------------------------------ //
+        async function cargarSeries(study_uid) {
+            // Store the selected study UID on the panel's dataset
+            document.getElementById("series_seleccionadas").dataset.study_uid = study_uid;
+
+            const formData = new FormData();
+            formData.append("study_uid", study_uid);
+            formData.append("modality",  currentModality);
+
+            const resp   = await fetch("/find_series", { method: "POST", body: formData });
+            const series = await resp.json();
+
+            const container = document.getElementById("series");
+            container.innerHTML = "<h3>Available series:</h3>";
+
+            if (!Array.isArray(series) || series.length === 0) {
+                container.innerHTML += '<p class="muted">No series available for this modality.</p>';
+                document.getElementById("retrieveBtn").style.display = "none";
+                return;
+            }
+
+            series.forEach(serie => {
+                const label       = document.createElement("label");
+                label.innerHTML = `
+                    <input type="checkbox" name="series" value="${serie.series_uid}">
+                    ${serie.description || "(no description)"}`;
+                container.appendChild(label);
+            });
+
+            document.getElementById("retrieveBtn").style.display = "inline-block";
+        }
+
+        // ------------------------------------------------------------------ //
+        // 3. Submit a retrieve job                                            //
+        // ------------------------------------------------------------------ //
+        async function ejecutarRetrieve() {
+            const estado  = document.getElementById("estado");
+            const btn     = document.getElementById("retrieveBtn");
+            const bar     = document.getElementById("progress-bar");
+            const barWrap = document.getElementById("progress");
+            const badge   = document.getElementById("status-badge");
+            const aheadEl = document.getElementById("queue-ahead");
+
+            // Initial UI feedback
+            estado.textContent  = "Queuing job…";
+            btn.disabled        = true;
+            badge.textContent   = "Queued";
+            badge.className     = "badge";
+            setDeterminate(barWrap, bar, 2);  // small progress to signal activity
+
+            // Collect selected series UIDs
+            const checkboxes = document.querySelectorAll('input[name="series"]:checked');
+            const series_uids = Array.from(checkboxes).map(cb => cb.value);
+            const study_uid   = document.getElementById("series_seleccionadas").dataset.study_uid;
+
+            const resp = await fetch("/retrieve_series", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    study_uid,
+                    series_uids,
+                    modality: currentModality,
+                }),
+            });
+
+            const result = await resp.json();
+
+            if (!resp.ok) {
+                estado.textContent = result.message || "Failed to queue the job";
+                badge.textContent  = "Failed";
+                badge.className    = "badge err";
+                btn.disabled       = false;
+                setDeterminate(barWrap, bar, 0);
+                return;
+            }
+
+            const job_id = result.job_id;
+            estado.textContent  = `Job queued — ID: ${job_id}`;
+            aheadEl.textContent = "";
+
+            // Start polling for status updates every 1.5 s
+            if (pollingInterval) clearInterval(pollingInterval);
+            pollingInterval = setInterval(() => pollJobStatus(job_id), 1500);
+        }
+
+        // ------------------------------------------------------------------ //
+        // Progress bar helpers                                                //
+        // ------------------------------------------------------------------ //
+        function setDeterminate(progressEl, barEl, percent) {
+            progressEl.classList.remove("indeterminate");
+            barEl.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+        }
+
+        function setIndeterminate(progressEl) {
+            progressEl.classList.add("indeterminate");
+        }
+
+        // ------------------------------------------------------------------ //
+        // 4. Poll job status and update UI                                    //
+        // ------------------------------------------------------------------ //
+        async function pollJobStatus(job_id) {
+            const estado      = document.getElementById("estado");
+            const btn         = document.getElementById("retrieveBtn");
+            const bar         = document.getElementById("progress-bar");
+            const barWrap     = document.getElementById("progress");
+            const badge       = document.getElementById("status-badge");
+            const aheadEl     = document.getElementById("queue-ahead");
+            const queueSizeEl = document.getElementById("queue-size");
+
+            const s = await fetch(`/job_status/${job_id}`);
+            if (!s.ok) {
+                estado.textContent = "Could not retrieve job status";
+                clearInterval(pollingInterval);
+                btn.disabled      = false;
+                badge.textContent = "Failed";
+                badge.className   = "badge err";
+                setDeterminate(barWrap, bar, 0);
+                return;
+            }
+
+            const data     = await s.json();
+            const position = data.position_in_queue;
+            const qsize    = typeof data.queue_size === "number" ? data.queue_size : null;
+
+            if (data.status === "queued") {
+                badge.textContent = "Queued";
+                badge.className   = "badge";
+
+                const ahead = (typeof position === "number") ? Math.max(0, position - 1) : null;
+                aheadEl.textContent     = (ahead !== null) ? `Ahead in queue: ${ahead}` : "";
+                queueSizeEl.textContent = (qsize !== null) ? `Total queued: ${qsize}`   : "";
+
+                // Approximate queue progress (5 % minimum to avoid empty bar)
+                let pct = 5;
+                if (typeof position === "number" && qsize > 0) {
+                    pct = Math.round(((qsize - position) / qsize) * 100);
+                    pct = Math.max(5, Math.min(98, pct));
+                }
+                setDeterminate(barWrap, bar, pct);
+                estado.textContent = `${data.message || "Queued"}${position != null ? ` (position: ${position})` : ""}`;
+
+            } else if (data.status === "running") {
+                badge.textContent       = "Running";
+                badge.className         = "badge";
+                aheadEl.textContent     = "";
+                queueSizeEl.textContent = (qsize !== null) ? `Total queued: ${qsize}` : "";
+                estado.textContent      = data.message || "Processing…";
+                setIndeterminate(barWrap);   // animated stripe while running
+
+            } else if (data.status === "finished") {
+                badge.textContent       = "Completed";
+                badge.className         = "badge ok";
+                aheadEl.textContent     = "";
+                queueSizeEl.textContent = "";
+                estado.textContent      = data.message || "Completed";
+                setDeterminate(barWrap, bar, 100);
+                clearInterval(pollingInterval);
+                btn.disabled = false;
+
+            } else if (data.status === "failed") {
+                badge.textContent       = "Failed";
+                badge.className         = "badge err";
+                aheadEl.textContent     = "";
+                queueSizeEl.textContent = "";
+                estado.textContent      = data.message || "Processing failed";
+                setDeterminate(barWrap, bar, 0);
+                clearInterval(pollingInterval);
+                btn.disabled = false;
+
+            } else {
+                badge.textContent = "Unknown status";
+                badge.className   = "badge";
+                setDeterminate(barWrap, bar, 0);
+            }
+        }
+    </script>
+</head>
+
+<body>
+    <!-- ------------------------------------------------------------------- -->
+    <!-- Header — replace logo and title to match your project               -->
+    <!-- ------------------------------------------------------------------- -->
+    <header>
+        <img src="/static/logo-geibac.png" alt="GEIBAC Logo">
+        <div>
+            <h2>GEIBAC — NeuroRIS-AI</h2>
+            <p>AI integration in radiological workflows for neurosurgical pathologies</p>
+        </div>
+    </header>
+
+    <!-- ------------------------------------------------------------------- -->
+    <!-- Study search form                                                    -->
+    <!-- ------------------------------------------------------------------- -->
+    <form id="searchForm" onsubmit="event.preventDefault(); buscarEstudios();">
+        <label>Patient ID:
+            <input type="text" name="patient_id" required>
+        </label>
+        <label>Study date:
+            <input type="date" name="study_date">
+        </label>
+        <label>Modality:
+            <select name="modality">
+                <option value="MR">MR — RH-GlioSeg</option>
+                <option value="CT">CT — CEREBLEED</option>
+            </select>
+        </label>
+        <button type="submit">🔍 Search studies</button>
+    </form>
+
+    <!-- Study list (populated dynamically) -->
+    <div id="estudios"></div>
+
+    <!-- ------------------------------------------------------------------- -->
+    <!-- Series panel + retrieve button + status widget                      -->
+    <!-- ------------------------------------------------------------------- -->
+    <div id="series_seleccionadas" data-study_uid="">
+        <!-- Series checkboxes (populated dynamically) -->
+        <div id="series"></div>
+
+        <button id="retrieveBtn"
+                onclick="ejecutarRetrieve()"
+                style="display:none;">
+            🚚 Retrieve selected series
+        </button>
+
+        <!-- Job status row -->
+        <div class="status-row">
+            <span id="status-badge" class="badge">—</span>
+            <span id="queue-ahead"  class="small muted"></span>
+            <span id="queue-size"   class="small muted"></span>
+        </div>
+
+        <!-- Progress bar -->
+        <div class="progress-wrap">
+            <div id="progress" class="progress">
+                <div id="progress-bar" class="bar"></div>
+            </div>
+        </div>
+
+        <!-- Human-readable status message -->
+        <p id="estado"></p>
+    </div>
+</body>
+</html>
